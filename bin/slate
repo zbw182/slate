@@ -1,0 +1,14 @@
+#!/opt/homebrew/bin/python3
+"""Executable entrypoint for Slate CLI."""
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from slate.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())
