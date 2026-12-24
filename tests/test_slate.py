@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from slate.autorun import infer_shoot_date, run_autorun_trigger
 from slate.cli import main, slugify_shoot_name
 from slate.copier import execute_import_plan
 from slate.metadata import format_fps_label, normalize_camera_name, read_arw_camera_model
@@ -192,6 +193,42 @@ class TestEndToEndIngest(unittest.TestCase):
             ])
         self.assertEqual(rc2, 1)
         self.assertFalse((self.media_dir / "2026_12_20_lions_rock").exists())
+
+    def test_infer_shoot_date_and_autorun_trigger(self) -> None:
+        import os
+
+        # Set deterministic mtime (2026-12-23 12:00 local) on A1ii photos
+        target_ts = 1798027200  # 2026-12-23 UTC
+        for p in (self.a1 / "DCIM/100MSDCF").glob("*.ARW"):
+            os.utime(p, (target_ts, target_ts))
+
+        plan = build_import_plan([self.a1], self.media_dir, self.media_dir / "_tmp")
+        inferred = infer_shoot_date(plan.items_to_copy)
+        self.assertIn(inferred, ("2026_12_22", "2026_12_23", "2026_12_24"))
+
+        # Test autorun trigger: discovers card, prompts user, launches terminal with --yes --eject
+        seen_file = self.root / "seen.json"
+        lock_file = self.root / "lock"
+        with (
+            mock.patch("slate.autorun.SEEN_STATE_PATH", seen_file),
+            mock.patch("slate.autorun.STATE_DIR", self.root),
+            mock.patch("slate.autorun.LOCK_PATH", lock_file),
+            mock.patch("slate.autorun.discover_sony_volumes", return_value=[self.a1]),
+            mock.patch("slate.autorun.prompt_shoot_name_dialog", return_value="hk_street_shoot") as m_prompt,
+            mock.patch("slate.autorun._launch_import_in_terminal") as m_launch,
+        ):
+            rc = run_autorun_trigger(self.media_dir, Path("/usr/local/bin/slate"), debounce_seconds=0)
+            self.assertEqual(rc, 0)
+            m_prompt.assert_called_once()
+            m_launch.assert_called_once()
+            _, kwargs = m_launch.call_args
+            self.assertEqual(kwargs["shoot_name"], "hk_street_shoot")
+            self.assertEqual(kwargs["sources"], [self.a1])
+
+            # Second trigger while still mounted should NOT re-prompt
+            rc2 = run_autorun_trigger(self.media_dir, Path("/usr/local/bin/slate"), debounce_seconds=0)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(m_prompt.call_count, 1)
 
 
 if __name__ == "__main__":

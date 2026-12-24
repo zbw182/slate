@@ -13,11 +13,31 @@ from pathlib import Path
 from typing import Optional
 
 from . import __version__
+from .autorun import (
+    LOG_PATH,
+    autorun_status,
+    infer_shoot_date,
+    install_launch_agent,
+    run_autorun_trigger,
+    send_notification,
+    uninstall_launch_agent,
+)
 from .copier import eject_volume, execute_import_plan, format_bytes
 from .models import ImportPlan, MediaItem
 from .scanner import build_import_plan, discover_sony_volumes
 
 DEFAULT_MEDIA_DIR = Path.home() / "Documents" / "Media"
+
+
+def _resolve_slate_bin() -> Path:
+    """Resolve the installed `slate` launcher script path."""
+    local_bin = Path.home() / ".local" / "bin" / "slate"
+    if local_bin.exists():
+        return local_bin
+    repo_bin = Path(__file__).resolve().parent.parent / "bin" / "slate"
+    if repo_bin.exists():
+        return repo_bin
+    return Path(sys.argv[0]).resolve()
 
 
 class Style:
@@ -95,7 +115,7 @@ def _bucket_sort_key(bucket: str) -> tuple[int, str, float]:
     return (1, cat, fps_num)
 
 
-def print_plan(plan: ImportPlan, st: Style, verify: bool) -> None:
+def print_plan(plan: ImportPlan, st: Style, verify: bool, auto_eject: bool) -> None:
     """Render the full dry-run / confirmation plan."""
     print()
     print(st.bold(f"Slate v{__version__} — Import Plan"))
@@ -117,6 +137,7 @@ def print_plan(plan: ImportPlan, st: Style, verify: bool) -> None:
     print()
     print(f"{st.bold('Destination:')} {plan.shoot_dir}")
     print(f"{st.bold('Verify mode:')} {'blake2b checksum + size' if verify else 'size only (--no-verify)'}")
+    print(f"{st.bold('After copy:')}  {'auto-eject card(s)' if auto_eject else 'keep card(s) mounted (--no-eject)'}")
     print()
 
     # Copy breakdown
@@ -209,7 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--date",
-        help="Override shoot date prefix (format: YYYY_MM_DD, default: today).",
+        help="Override shoot date prefix (format: YYYY_MM_DD; default: auto-inferred from new media).",
     )
     p.add_argument(
         "--media-dir",
@@ -242,12 +263,39 @@ def build_parser() -> argparse.ArgumentParser:
     eject_grp.add_argument(
         "--eject",
         action="store_true",
-        help="Automatically safe-eject imported cards after a successful verified copy.",
+        help="Automatically safe-eject imported cards after a successful verified copy (default).",
     )
     eject_grp.add_argument(
         "--no-eject",
         action="store_true",
-        help="Do not eject or prompt to eject cards after import.",
+        help="Keep cards mounted after import instead of auto-ejecting.",
+    )
+    p.add_argument(
+        "--notify",
+        action="store_true",
+        help="Send a macOS notification banner when the import finishes.",
+    )
+
+    auto_grp = p.add_argument_group("autorun on card insertion (macOS LaunchAgent)")
+    auto_grp.add_argument(
+        "--autorun-install",
+        action="store_true",
+        help="Install and enable the macOS LaunchAgent to auto-prompt on Sony card insertion.",
+    )
+    auto_grp.add_argument(
+        "--autorun-uninstall",
+        action="store_true",
+        help="Disable and remove the macOS card-insertion LaunchAgent.",
+    )
+    auto_grp.add_argument(
+        "--autorun-status",
+        action="store_true",
+        help="Check whether card-insertion autorun is installed and active.",
+    )
+    auto_grp.add_argument(
+        "--autorun-trigger",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
@@ -256,15 +304,49 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     st = Style()
+    media_root = args.media_dir.expanduser()
+    slate_bin = _resolve_slate_bin()
 
-    # 1. Resolve date prefix
+    # Handle autorun management commands first
+    if args.autorun_install:
+        try:
+            plist_path = install_launch_agent(slate_bin=slate_bin, media_root=media_root)
+            print(st.green("✓ Installed and activated Slate card-insertion autorun!"))
+            print(f"  LaunchAgent: {plist_path}")
+            print(f"  Log file:    {LOG_PATH}")
+            print(st.dim("  Plug in any Sony card to auto-prompt for shoot name, import new files, and auto-eject."))
+            return 0
+        except Exception as exc:
+            print(st.red(f"Failed to install autorun LaunchAgent: {exc}"), file=sys.stderr)
+            return 1
+
+    if args.autorun_uninstall:
+        removed = uninstall_launch_agent()
+        if removed:
+            print(st.green("✓ Uninstalled Slate card-insertion autorun."))
+        else:
+            print(st.yellow("Slate autorun LaunchAgent was not installed."))
+        return 0
+
+    if args.autorun_status:
+        exists, loaded, plist_path = autorun_status()
+        status_txt = st.green("active") if (exists and loaded) else st.yellow("inactive")
+        print(f"Slate autorun: {status_txt}")
+        print(f"  LaunchAgent: {plist_path} ({'present' if exists else 'missing'})")
+        print(f"  Loaded:      {'yes' if loaded else 'no'}")
+        print(f"  Log file:    {LOG_PATH}")
+        return 0
+
+    if args.autorun_trigger:
+        return run_autorun_trigger(media_root=media_root, slate_bin=slate_bin)
+
+    # 1. Validate explicit date if given
+    explicit_date: Optional[str] = None
     if args.date:
-        date_prefix = args.date.strip().replace("-", "_")
-        if not re.match(r"^\d{4}_\d{1,2}_\d{1,2}$", date_prefix):
+        explicit_date = args.date.strip().replace("-", "_")
+        if not re.match(r"^\d{4}_\d{1,2}_\d{1,2}$", explicit_date):
             print(st.red(f"Invalid --date '{args.date}'. Expected YYYY_MM_DD."), file=sys.stderr)
             return 2
-    else:
-        date_prefix = dt.date.today().strftime("%Y_%m_%d")
 
     # 2. Discover or validate source cards
     if args.source:
@@ -281,10 +363,22 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(st.dim("Plug in a card (or pass --source /path/to/card) and run 'slate' again."))
             return 1
 
-    # 3. Determine shoot folder name
+    # 3. Scan cards first so we can auto-infer shoot date & skip prompting if nothing new
+    print(st.dim("Scanning cards and checking existing media..."))
+    preview_plan = build_import_plan(
+        sources=sources,
+        media_root=media_root,
+        shoot_dir=media_root / "_pending",
+        skip_existing=not args.include_existing,
+        exact_fps=args.exact_fps,
+    )
+
+    date_prefix = explicit_date or infer_shoot_date(preview_plan.items_to_copy)
+
+    # 4. Determine shoot folder name
     shoot_input = args.name
     if not shoot_input:
-        if args.dry_run or args.yes or not sys.stdin.isatty():
+        if not preview_plan.items_to_copy or args.dry_run or args.yes or not sys.stdin.isatty():
             shoot_input = "shoot"
         else:
             try:
@@ -297,21 +391,20 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return 2
 
     folder_name = slugify_shoot_name(shoot_input, date_prefix)
-    media_root = args.media_dir.expanduser()
     shoot_dir = media_root / folder_name
-
-    # 4. Scan cards and build plan
-    print(st.dim("Scanning cards and checking existing media..."))
-    plan = build_import_plan(
-        sources=sources,
-        media_root=media_root,
+    plan = ImportPlan(
         shoot_dir=shoot_dir,
-        skip_existing=not args.include_existing,
-        exact_fps=args.exact_fps,
+        media_root=preview_plan.media_root,
+        cards=preview_plan.cards,
+        items_to_copy=preview_plan.items_to_copy,
+        items_skipped=preview_plan.items_skipped,
+        disk_free_bytes=preview_plan.disk_free_bytes,
+        disk_total_bytes=preview_plan.disk_total_bytes,
     )
 
     verify = not args.no_verify
-    print_plan(plan, st, verify=verify)
+    auto_eject = not args.no_eject
+    print_plan(plan, st, verify=verify, auto_eject=auto_eject)
 
     if args.dry_run:
         return 0
@@ -319,15 +412,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not plan.items_to_copy:
         if plan.unreadable_cards:
             return 1
-        # Still offer eject if user passed --eject or interactively confirms
-        if not args.no_eject:
+        if auto_eject:
             ejectable = [c.volume for c in plan.cards if str(c.volume).startswith("/Volumes/")]
-            if ejectable and (args.eject or (sys.stdin.isatty() and _prompt_yes_no("Safely eject card(s)?", default=False))):
+            if ejectable and (
+                args.eject
+                or (sys.stdin.isatty() and _prompt_yes_no("All files already imported. Safely eject card(s)?", default=False))
+            ):
                 _run_ejects(ejectable, st)
         return 0
 
     if not plan.has_enough_space:
         print(st.red("Aborting: free up disk space before importing."))
+        if args.notify:
+            send_notification("Slate — Import Aborted", "Insufficient disk space on destination drive.")
         return 1
 
     # 5. Confirm before writing anything
@@ -353,6 +450,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"  {st.red('✗')} {err}")
         if len(stats.errors) > 10:
             print(f"  ... and {len(stats.errors) - 10} more")
+        if args.notify:
+            send_notification("Slate — Import Errors", f"{len(stats.errors)} error(s) occurred; card was NOT ejected.")
         return 1
 
     verify_txt = f" ({stats.files_verified:,} blake2b verified)" if verify else ""
@@ -366,28 +465,31 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"  Destination: {shoot_dir}")
     print(f"  Disk free:   {format_bytes(usage.free)}")
 
-    # 8. Safe-eject imported volumes
-    if not args.no_eject:
+    # 8. Auto-eject imported volumes (default ON unless --no-eject)
+    ejected_names: list[str] = []
+    if auto_eject:
         imported_vols = sorted({item.volume for item in plan.items_to_copy if str(item.volume).startswith("/Volumes/")})
         if imported_vols:
-            should_eject = args.eject or (
-                sys.stdin.isatty()
-                and _prompt_yes_no(
-                    f"Safely eject {', '.join(v.name for v in imported_vols)}?",
-                    default=False,
-                )
-            )
-            if should_eject:
-                _run_ejects(imported_vols, st)
+            ejected_names = _run_ejects(imported_vols, st)
+
+    if args.notify:
+        eject_note = f" • Ejected {', '.join(ejected_names)}" if ejected_names else ""
+        send_notification(
+            f"Slate — {folder_name} Complete",
+            f"{stats.files_copied:,} files ({format_bytes(stats.bytes_copied)}) verified{eject_note}",
+        )
 
     return 0
 
 
-def _run_ejects(volumes: list[Path], st: Style) -> None:
+def _run_ejects(volumes: list[Path], st: Style) -> list[str]:
     print()
+    ejected: list[str] = []
     for vol in volumes:
         ok, msg = eject_volume(vol)
         if ok:
             print(f"  {st.green('✓')} Ejected {vol.name}")
+            ejected.append(vol.name)
         else:
             print(f"  {st.yellow('!')} Could not eject {vol.name}: {msg}")
+    return ejected

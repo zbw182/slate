@@ -1,6 +1,6 @@
 # Slate
 
-CLI tool for ingesting Sony camera cards (A1 II, FX5, FX3, FX6, etc.) into `~/Documents/Media` with automatic organization by camera, format (`RAW` / `SLOG3` / `RAWS`), and frame rate.
+CLI tool for ingesting Sony camera cards (A1 II, FX5, FX3, FX6, etc.) into `~/Documents/Media` with automatic organization by camera, format (`RAW` / `SLOG3` / `RAWS`), and frame rate — plus optional macOS autorun on card insertion.
 
 ## Organization Layout
 
@@ -19,34 +19,52 @@ CLI tool for ingesting Sony camera cards (A1 II, FX5, FX3, FX6, etc.) into `~/Do
         └── 120fps/
 ```
 
-## Usage
+## Autorun on Card Insertion (macOS)
 
 ```bash
-# Interactive mode (auto-detects cards, prompts for shoot name, previews plan, confirms)
+# Enable macOS LaunchAgent (triggers automatically when a Sony card is plugged in)
+slate --autorun-install
+
+# Check status or disable
+slate --autorun-status
+slate --autorun-uninstall
+```
+
+When you insert a Sony card:
+1. Slate debounces briefly (so dual cards plugged in together are handled in one go), ignores non-Sony volumes, and skips files already in `~/Documents/Media`.
+2. If all files on the card are already imported, it posts a quiet notification and does not interrupt you.
+3. If new files are found, a native macOS dialog shows the new media summary, auto-inferred shoot date, and free disk space, prompting you for the shoot name.
+4. Submitting opens a terminal window with live transfer speed + `blake2b` verification and **automatically safe-ejects** the card(s) when finished (plus a completion notification).
+
+## Manual CLI Usage
+
+```bash
+# Interactive mode (auto-detects cards, infers date, prompts for shoot name, confirms, auto-ejects)
 slate
 
-# Specify shoot name directly (still previews plan and asks confirmation)
-slate lions_rock
+# Specify shoot name directly (still previews plan and confirms before copying)
+slate hk_street_shoot
 
 # Preview only without copying
-slate lions_rock --dry-run
+slate hk_street_shoot --dry-run
 
-# Auto-confirm and safe-eject cards when verified
-slate lions_rock --yes --eject
+# Auto-confirm and keep card mounted after copy
+slate hk_street_shoot --yes --no-eject
 
 # Override date, include already-imported files, or use exact frame-rate labels
-slate lions_rock --date 2026_12_20 --include-existing --exact-fps
+slate hk_street_shoot --date 2026_12_23 --include-existing --exact-fps
 
 # Scan a specific card/folder explicitly
-slate lions_rock --source /Volumes/A004CBLC
+slate hk_street_shoot --source /Volumes/A004CBLC
 ```
 
 ## Key Features
 
+- **Autorun on card insertion** via macOS `LaunchAgent` (`StartOnMount`), native shoot-name prompt, and live terminal progress
 - **Auto-detects Sony cards** under `/Volumes` (skips Macintosh HD, external backup SSDs, and NAS shares)
+- **Auto-infers shoot date** from the new media files on the card
 - **Camera detection** from Sony XML `Device/@modelName` and `.ARW` EXIF tags
 - **Duplicate detection** against everything already in `~/Documents/Media` (by filename + exact byte size)
 - **Disk space pre-check** before copying anything
 - **Parallel per-card streaming copy** with atomic `.part` writes and **`blake2b` readback checksum verification**
-- **Resilient I/O error reporting** if a card reader drops out
-- **Safe eject** via `diskutil eject` after verified import
+- **Auto safe-eject** via `diskutil eject` after a verified, error-free copy (override with `--no-eject`)
